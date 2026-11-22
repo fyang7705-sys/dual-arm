@@ -20,7 +20,8 @@ def simulator_command(config):
     simulator = [str(REPO_ROOT / "scripts/isaac_env_server.py"), "--task", str(config["rollout_task"]),
                  "--env-cfg", str(config["env_cfg"]), "--num-envs", str(config.get("num_envs", 1)),
                  "--port", str(config.get("env_port", 5555)), "--host", str(config.get("env_host", "127.0.0.1")),
-                 "--seed", str(config.get("seed", 0)), "--layout-source", "random", "--device", "cuda:0",
+                 "--seed", str(config.get("seed", 0)), "--layout-source", str(config.get("layout_source", "random")),
+                 "--device", "cuda:0",
                  "--headless", "--enable_cameras", "--kit_args",
                  "--enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera"]
     if config.get("domain_randomization", False):

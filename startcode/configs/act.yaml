@@ -2,6 +2,7 @@
 bench_name: RoboDojo
 data_task: stack_blocks
 rollout_task: stack_blocks_random
+layout_source: train
 eval_task: stack_blocks_random
 env_cfg: arx_x5
 action_type: ee

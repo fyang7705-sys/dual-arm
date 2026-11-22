@@ -7,6 +7,7 @@ end-effector control and camera read to a plain task object.
 
 from __future__ import annotations
 
+import random
 from copy import deepcopy
 
 
@@ -71,11 +72,8 @@ def install_parallel_control(task, observation_cfg: dict, task_name: str) -> Non
     task.take_action_batch = take_action_batch
 
 
-def bind_eval_layouts(task, task_name: str, config_name: str, seed: int = 0):
-    """Point each scene at an official eval layout before ``reset``.
-
-    Training seeds are layout indices modulo the number of saved layouts.
-    """
+def bind_eval_layouts(task, task_name: str, config_name: str, seed: int = 0, *, split: str | None = None):
+    """Load saved layouts on reset, optionally using the fixed stack-blocks split."""
 
     from env.seed_manager.seed_manager import SeedManager
 
@@ -84,25 +82,55 @@ def bind_eval_layouts(task, task_name: str, config_name: str, seed: int = 0):
             "num_envs": int(task.num_envs),
             "task_name": task_name,
             "config_name": config_name,
-            "seed": int(seed),
+            "seed": 0 if split is not None else int(seed),
         }
     )
     manager.init_eval()
     layouts = list(manager.seed_list)
+    if split is not None:
+        if task_name != "stack_blocks_random":
+            raise ValueError("The training layout split is defined for stack_blocks_random")
+        if len(layouts) < 2:
+            raise ValueError("Need at least two layouts for a train/validation split")
+        shuffled = layouts.copy()
+        random.Random(0).shuffle(shuffled)
+        validation_count = max(1, round(len(layouts) * 0.1))
+        validation_layouts = set(shuffled[:validation_count])
+        if split == "validation":
+            layouts = sorted(validation_layouts)
+        else:
+            layouts = [layout for layout in layouts if layout not in validation_layouts]
     if not layouts:
-        raise RuntimeError(f"No eval layouts for {task_name} / {config_name}.")
+        raise RuntimeError(f"No {split or 'eval'} layouts for {task_name} / {config_name}")
     original = task.reset
+    scene_manager = task.scene_manager
+    layout_manager = scene_manager.layout_manager
 
     def reset(seed=None, options=None):
         seeds = list(seed) if isinstance(seed, (list, tuple)) else [seed]
         if len(seeds) != int(task.num_envs):
             raise ValueError(f"Expected {task.num_envs} seeds, got {len(seeds)}.")
-        for index, item in enumerate(seeds):
-            layout = layouts[int(item) % len(layouts)]
-            task.scene_manager.layout_manager.set_saved_layout(
-                index, manager.get_seed_scene_info(layout)
-            )
-        return original(seed=list(seeds), options=options)
+        selected = [layouts[int(item) % len(layouts)] for item in seeds]
+        # CUDA rigid bodies are created when the simulation starts. A soft
+        # reset reloads the layout records without creating the new bodies.
+        if task.sim is not None:
+            task.close()
+            task.capture_manager.tiled_render_products.clear()
+        for index, layout in enumerate(selected):
+            layout_manager.set_saved_layout(index, manager.get_seed_scene_info(layout))
+        result = original(seed=seeds, options=options)
+        scene_manager.apply_saved_poses(list(range(len(seeds))))
+        if split is not None:
+            for index, layout in enumerate(selected):
+                missing = []
+                for label in ("block_0", "block_1", "block_2"):
+                    name = layout_manager.get_instance_name(env_idx=index, label=label)
+                    if name is None or layout_manager.get_scene_object(env_idx=index, inst_name=name) is None:
+                        missing.append(label)
+                if missing:
+                    raise RuntimeError(f"Layout {layout} for episode seed {seeds[index]} is missing {missing}")
+            print(f"[env] reset {split} episode_seeds={seeds} layout_indices={selected}", flush=True)
+        return result
 
     task.reset = reset
     return len(layouts)

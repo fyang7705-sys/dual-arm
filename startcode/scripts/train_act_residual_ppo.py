@@ -420,22 +420,24 @@ def collect(learner, env, config, update_index):
                     raise RuntimeError('Environment step batch size mismatch')
                 keep = []
                 for i, result in zip(running, results):
-                    obs, reward, terminated, truncated, info = result
-                    if not math.isfinite(float(reward)):
-                        raise FloatingPointError('Environment returned non-finite reward')
+                    obs, _, terminated, truncated, info = result
+                    score = float(info['external_score'])
+                    if not math.isfinite(score):
+                        raise FloatingPointError('Environment returned non-finite benchmark score')
+                    reward = (score - last_scores[i]) / 100.0
                     obs['env_idx'] = i
                     observations[i] = obs
                     if learner.history is not None:
                         learner.history.update([obs])
                     item = pending[i]
-                    item['reward'] += gamma ** item['duration'] * float(reward)
+                    item['reward'] += gamma ** item['duration'] * reward
                     item['duration'] += 1
                     item['boundary'] = bool(terminated or truncated)
                     item['terminal'] = bool(terminated)
-                    raw_returns[i] += float(reward)
+                    raw_returns[i] += reward
                     frames[i] += 1
                     successes[i] = successes[i] or bool(info.get('success', False))
-                    last_scores[i] = float(info.get('external_score', 0))
+                    last_scores[i] = score
                     if not item['boundary']:
                         keep.append(i)
                 running = keep

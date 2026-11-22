@@ -21,7 +21,7 @@ parser.add_argument("--port", type=int, required=True)
 parser.add_argument("--host", default="127.0.0.1")
 parser.add_argument("--num-envs", type=int, default=1)
 parser.add_argument("--once", action="store_true")
-parser.add_argument("--layout-source", choices=("random", "eval"), default="random")
+parser.add_argument("--layout-source", choices=("random", "eval", "train", "validation"), default="random")
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--domain-randomization", action="store_true")
 AppLauncher.add_app_launcher_args(parser)
@@ -96,9 +96,12 @@ def main() -> None:
     OmegaConf.update(env_cfg, "sim.device", args.device, force_add=True)
     task = task_class(env_cfg, simulation_app)
     install_parallel_control(task, eval_cfg.get("observation", {}), task_name)
-    if args.layout_source == "eval":
-        bind_eval_layouts(task, task_name, args.env_cfg, seed=args.seed)
-    print(f"[env] task {task_name} ready num_envs {width} layouts={args.layout_source}", flush=True)
+    layouts = args.layout_source
+    if args.layout_source != "random":
+        split = None if args.layout_source == "eval" else args.layout_source
+        layout_count = bind_eval_layouts(task, task_name, args.env_cfg, seed=args.seed, split=split)
+        layouts = f"{args.layout_source} ({layout_count})"
+    print(f"[env] task {task_name} ready num_envs {width} layouts={layouts}", flush=True)
     try:
         serve(ParallelAdapter(task), args.host, args.port, once=args.once)
     finally:

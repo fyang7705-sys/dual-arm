@@ -68,10 +68,13 @@ def _seed_gripper_state(task) -> None:
     reward_manager = getattr(task, "reward_manager", None)
     if reward_manager is None:
         return
-    # EvalEnv.init_state reads env.success, which a plain task does not have.
-    # The score check all_robot_back_to_origin still needs the end-pose cache
-    # that init_state would have written for every active scene.
-    if hasattr(task, "success") and hasattr(reward_manager, "init_state"):
+    # stack_blocks_random checks current block poses and initial robot poses.
+    # The generic initializer also snapshots every object with NumPy.
+    if (
+        type(task).__name__ != "stack_blocks_random"
+        and hasattr(task, "success")
+        and hasattr(reward_manager, "init_state")
+    ):
         reward_manager.init_state()
         return
     _record_origin_endpose(task, reward_manager)
