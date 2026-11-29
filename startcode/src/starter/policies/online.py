@@ -15,6 +15,7 @@ from starter.policies.runtime import (FORMAT, append_metrics, assert_same_state,
                                       load_payload, observation_arrays, ObservationHistory, pick_device, project_actions,
                                       restore_rng, rng_state, run_directory, save_checkpoint,
                                       seed_everything, tensor_observations)
+from starter.rewards.grasp import training_reward
 
 
 def gae(records, gamma, lam):
@@ -199,6 +200,7 @@ def collect(learner, env, config, update_index):
         per_env = [[] for _ in range(width)]
         raw_returns, successes = [0.0] * width, [False] * width
         last_scores, frames = [0.0] * width, [0] * width
+        grasped_blocks = [0] * width
         for decision in range(cap):
             selected = [observations[i] for i in active]
             actions, images, states, values, traces = learner.sample(selected)
@@ -211,21 +213,22 @@ def collect(learner, env, config, update_index):
                 results = env.step_batch([action_lookup[i][step].tolist() for i in running], running)
                 keep = []
                 for i, result in zip(running, results):
-                    obs, reward, terminated, truncated, info = result
+                    obs, _, terminated, truncated, info = result
+                    reward = training_reward(info)
                     obs["env_idx"] = i
                     observations[i] = obs
                     if learner.history is not None:
                         learner.history.update([obs])
                     item = pending[i]
-                    # The environment provides the unchanged binary task reward.
-                    item["reward"] += gamma ** item["duration"] * float(reward)
+                    item["reward"] += gamma ** item["duration"] * reward
                     item["duration"] += 1
                     item["boundary"] = bool(terminated or truncated)
                     item["terminal"] = bool(terminated)
-                    raw_returns[i] += float(reward)
+                    raw_returns[i] += reward
                     frames[i] += 1
                     successes[i] = successes[i] or bool(info.get("success", False))
                     last_scores[i] = float(info.get("external_score", 0))
+                    grasped_blocks[i] = info.get("grasped_blocks", 0)
                     if not item["boundary"]:
                         keep.append(i)
                 running = keep
@@ -245,6 +248,7 @@ def collect(learner, env, config, update_index):
             records.extend(per_env[i])
             episode_metrics.append({"seed": seeds[i], "return": raw_returns[i], "success": successes[i],
                                     "score": last_scores[i], "steps": frames[i],
+                                    "grasped_blocks": grasped_blocks[i],
                                     "collector_cutoff": not per_env[i][-1]["terminal"] and i in active})
     return records, episode_metrics
 

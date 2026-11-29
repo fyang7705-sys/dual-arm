@@ -46,6 +46,7 @@ from starter.envs.remote import RemoteEnv
 from starter.interfaces import ACTION_DIM, pack_ee_action
 from starter.paths import REPO_ROOT
 from starter.policies.act_model import ACT
+from starter.rewards.grasp import training_reward
 
 FORMAT = "dual-arm.policy.v1"
 
@@ -408,6 +409,7 @@ def collect(learner, env, config, update_index):
         per_env = [[] for _ in range(width)]
         raw_returns, successes = ([0.0] * width, [False] * width)
         last_scores, frames = ([0.0] * width, [0] * width)
+        grasped_blocks = [0] * width
         for decision in range(cap):
             selected = [observations[i] for i in active]
             actions, images, states, values, traces = learner.sample(selected)
@@ -424,7 +426,7 @@ def collect(learner, env, config, update_index):
                     score = float(info['external_score'])
                     if not math.isfinite(score):
                         raise FloatingPointError('Environment returned non-finite benchmark score')
-                    reward = (score - last_scores[i]) / 100.0
+                    reward = training_reward(info)
                     obs['env_idx'] = i
                     observations[i] = obs
                     if learner.history is not None:
@@ -438,6 +440,7 @@ def collect(learner, env, config, update_index):
                     frames[i] += 1
                     successes[i] = successes[i] or bool(info.get('success', False))
                     last_scores[i] = score
+                    grasped_blocks[i] = info.get("grasped_blocks", 0)
                     if not item['boundary']:
                         keep.append(i)
                 running = keep
@@ -456,7 +459,7 @@ def collect(learner, env, config, update_index):
         for i in range(width):
             gae(per_env[i], gamma, lam)
             records.extend(per_env[i])
-            episode_metrics.append({'seed': seeds[i], 'return': raw_returns[i], 'success': successes[i], 'score': last_scores[i], 'steps': frames[i], 'collector_cutoff': not per_env[i][-1]['terminal'] and i in active})
+            episode_metrics.append({'seed': seeds[i], 'return': raw_returns[i], 'success': successes[i], 'score': last_scores[i], 'steps': frames[i], 'grasped_blocks': grasped_blocks[i], 'collector_cutoff': not per_env[i][-1]['terminal'] and i in active})
     return (records, episode_metrics)
 
 def train(kind, config):

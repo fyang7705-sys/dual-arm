@@ -1,8 +1,7 @@
 """In-process adapter around a RoboDojo stack-blocks task.
 
-The adapter does not edit the task reward. ``step`` returns the binary reward;
-``info.external_score`` preserves benchmark points. Block poses are available only
-through ``get_privileged_state``.
+The adapter returns the binary task reward and benchmark score separately.
+Parallel rollouts also report a shaped training reward computed in the simulator.
 """
 
 from __future__ import annotations
@@ -19,6 +18,7 @@ from starter.interfaces import (
     pack_ee_action,
     unpack_ee_action,
 )
+from starter.rewards.grasp import GraspReward
 
 
 def _copy_image(value: Any) -> Any:
@@ -235,6 +235,7 @@ class ParallelAdapter:
         self.task = task
         self.num_envs = int(getattr(task, "num_envs", 1))
         self._slots = [StackBlocksAdapter(task, env_index=index) for index in range(self.num_envs)]
+        self._grasp_rewards: list[GraspReward] = []
 
     def reset_batch(self, seeds) -> tuple[list[dict], list[dict]]:
         seeds = [None if seed is None else int(seed) for seed in seeds]
@@ -250,6 +251,10 @@ class ParallelAdapter:
             slot._steps = 0
             observations.append(slot.policy_observation(self._raw(index)))
             infos.append({"env_name": type(self.task).__name__, "seed": seed, "env_index": index})
+        self._grasp_rewards = [
+            GraspReward(blocks, obs["proprio"])
+            for blocks, obs in zip(self._block_positions(), observations)
+        ]
         return observations, infos
 
     def step_batch(self, actions, active) -> list[tuple[dict, float, bool, bool, dict]]:
@@ -264,6 +269,7 @@ class ParallelAdapter:
         else:
             raise RuntimeError("The task has no take_action_batch, so it cannot step several environments.")
         raws = self._raw_batch(active)
+        block_positions = self._block_positions()
         results = []
         for raw, index in zip(raws, active):
             slot = self._slots[index]
@@ -273,6 +279,8 @@ class ParallelAdapter:
             invalid = slot._invalid()
             terminated = success or invalid
             truncated = slot._steps >= slot.step_limit and not terminated
+            observation = slot.policy_observation(raw)
+            grasp_reward = self._grasp_rewards[index]
             info = {
                 "success": success,
                 "external_score": float(score),
@@ -280,9 +288,18 @@ class ParallelAdapter:
                 "termination_reason": "invalid" if invalid else _reason(success, truncated),
                 "step_id": slot._steps,
                 "env_index": index,
+                "training_reward": 0.0 if invalid else grasp_reward.step(block_positions[index], observation["proprio"]),
+                "grasped_blocks": len(grasp_reward.grasped),
             }
-            results.append((slot.policy_observation(raw), float(success_reward), terminated, truncated, info))
+            results.append((observation, float(success_reward), terminated, truncated, info))
         return results
+
+    def _block_positions(self):
+        parser = self.task.reward_manager.func_parser
+        positions = list(zip(*(parser.get_label_pose(label)[0] for label in BLOCK_LABELS)))
+        if len(positions) != self.num_envs or any(block is None for scene in positions for block in scene):
+            raise RuntimeError("Pickup rewards require all three block poses in each scene")
+        return positions
 
     def privileged_batch(self, active) -> list[dict]:
         return [self._slots[int(index)].get_privileged_state() for index in active]

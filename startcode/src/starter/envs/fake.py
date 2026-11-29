@@ -116,7 +116,8 @@ class ToyBatchEnv:
             self.steps[index] += 1
             done = self.steps[index] >= self.step_limit
             result.append((self._observation(index), float(done), done, False,
-                           {"success": done, "external_score": 100.0 if done else 0.0, "test_only": True}))
+                           {"success": done, "external_score": 100.0 if done else 0.0,
+                            "training_reward": float(done), "test_only": True}))
         return result
 
     def privileged_batch(self, active):

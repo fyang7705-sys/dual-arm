@@ -20,7 +20,8 @@ bash scripts/eval_policy.sh --set kind=act --set ckpt=/absolute/path/policy_last
 
 在线和评测默认需要课程仿真镜像与 RoboDojo Assets；也支持已配置好的 native
 Isaac Python。正式任务为 `stack_blocks_random`，离线演示仍取标准 `stack_blocks`。
-奖励与 benchmark score 分开记录；不修改官方任务奖励；不使用 SHA256 校验。
+在线 PPO 每回合按首次抓起的不同积木累计 30 / 60 / 100 分，接近积木的进步另给最多 5 分。
+训练回报、官方成功率和 benchmark score 分别记录。项目不使用 SHA256 校验。
 
 CPU 测试使用合成轨迹和显式假环境，不证明真实任务成功。真实仿真、显存与正式
 成功率请在服务器上验证。权重/数据/镜像/输出不提交到 Git。

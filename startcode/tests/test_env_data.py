@@ -142,6 +142,44 @@ class ObservationContractTest(unittest.TestCase):
         self.assertEqual(results[1][4]["external_score"], 15.0)
         self.assertEqual(task.batch_calls, [([0, 1], 2)])
 
+    def test_parallel_pickup_and_approach_rewards(self):
+        task = FakeTask(step_lim=100, score=15.0)
+        poses = task.reward_manager.func_parser.poses
+        for index, (pos, _) in enumerate(poses.values()):
+            pos[:] = [index * 0.5, 0.0, 0.0]
+        raw = task.get_obs()
+        task.get_obs = lambda: raw
+        state = raw["state"]
+        state["left_ee_pose"] = [-0.4, 0, 0, 1, 0, 0, 0]
+        state["right_ee_pose"] = [2, 0, 0, 1, 0, 0, 0]
+        quarter_turn = 0.5 ** 0.5
+        adapter = ParallelAdapter(task)
+        adapter.reset_batch([0])
+
+        def step(x, z, opening=0.0):
+            state["left_ee_pose"] = [x, -0.145, z, quarter_turn, 0, 0, quarter_turn]
+            state["left_ee_joint_state"] = [opening]
+            obs, reward, _, _, info = adapter.step_batch([[0.0] * ACTION_DIM], [0])[0]
+            self.assertNotIn("blocks", obs)
+            self.assertEqual((reward, info["external_score"]), (0.0, 15.0))
+            return info["training_reward"], info["grasped_blocks"]
+
+        approach, count = step(-0.07, 0, opening=1)
+        self.assertTrue(0 < approach < 0.05 and count == 0)
+        self.assertEqual(step(-0.07, 0, opening=1), (0.0, 0))
+        for index, (pos, _) in enumerate(poses.values()):
+            x = pos[0]
+            self.assertEqual(step(x, 0)[1], index)  # No lift.
+            pos[2] = 0.05
+            self.assertEqual(step(x, 0.05, opening=1)[1], index)  # No closing.
+            self.assertEqual(step(x, 0.05), (0.0, index))  # First lifted sample.
+            self.assertEqual(step(x, 0.05), ((0.3, 0.3, 0.4)[index], index + 1))
+            self.assertEqual(step(x, 0.05), (0.0, index + 1))
+            pos[2] = 0.0
+        self.assertEqual(step(0, 0), (0.0, 3))
+        adapter.reset_batch([1])
+        self.assertEqual(step(0, 0), (0.0, 0))
+
     def test_success_score_terminates(self):
         task = FakeTask(step_lim=4, score=100.0)
         task.reward_manager.success_reward = 1.0

@@ -11,7 +11,7 @@
 
 这些是本项目独立实现的紧凑基线，不是原论文所有实验设置的逐项复现。没有使用预训练视觉大模型，不会自动下载骨干网络权重。默认 96×96 图像、10 步动作块只是起始超参，不意味着足够取得高堆叠成功率。
 
-选题接口：只有 `cam_head` RGB 和本体状态进入 actor/critic；本实现选择 16 维末端状态。每侧状态/动作是位置 xyz、四元数 wxyz、夹爪各 7+1 维，两侧合计 16。没有使用积木位置作为策略输入。奖励直接使用官方 `get_reward()` 的 0/1 成功信号，`get_score()` 的 0/15/100 仅写入日志。三块堆稳、收回机械臂等成功判定仍由上游任务维护，不修改任务外部奖励定义。
+在线 actor/critic 使用 `cam_head` RGB 和 16 维末端状态。每侧末端状态和动作均含位置 xyz、四元数 wxyz 和夹爪开度。积木位置只在仿真端计算训练奖励时使用。RoboDojo 的 `get_reward()` 提供 0/1 成功信号，`get_score()` 提供评测分数。
 
 离线示范来自标准版 `stack_blocks`；在线与正式评测默认 `stack_blocks_random`，包含不同积木集合和杂物。训练时根据 seed 新生成场景，不把正式评测布局用于训练。若课程最新通知另有规定，明确修改配置并在报告记录。
 
@@ -48,7 +48,7 @@
 | `src/starter/envs/remote.py` | TCP JSON/JPEG 服务器与客户端，reset/step/close、超时、错误信息、默认不发送特权位置 |
 | `src/starter/envs/parallel.py` | 并行采样数量约束工具，要求每轮 episode 数为场景数的正整数倍 |
 | `src/starter/envs/fake.py` | 原接口测试桩及 `ToyBatchEnv`，仅在明确选择 fake 时使用 |
-| `src/starter/rewards/intrinsic.py` | 保留内在奖励扩展工具；默认零，本分支训练器不添加额外奖励 |
+| `src/starter/rewards/grasp.py` | 首次抓取里程碑和接近积木的进步奖励 |
 | `src/starter/launch.py` | 激活 GPU 可见性、提前验证 checkpoint、启动/清理 Docker 或 native 仿真进程并运行学习器 |
 | `src/starter/sim_launch.py` | 单独启动环境服务器，供另一个终端的 external learner 使用 |
 | `src/starter/evaluation.py` | 基于真实 checkpoint 的 XPolicyLab 模型对象、单/批量预测、官方 WS PolicyServer |
@@ -215,7 +215,7 @@ online.train                        isaac_env_server.py
   Learner.sample                      AppLauncher → RoboDojo task
   RemoteEnv.reset_batch ──TCP──────→   ParallelAdapter.reset_batch
   RemoteEnv.step_batch  ──TCP──────→   末端 IK → 关节插值 → PhysX
-       ← RGB JPEG + 本体 + reward ──   相机同步 → 观测 → 官方奖励
+       ← RGB JPEG + 本体 + reward ──   相机同步 → 观测 → 训练奖励、官方评分
   GAE → PPO update                    成功 / 超时 / 无效 IK
 ```
 
@@ -225,7 +225,7 @@ online.train                        isaac_env_server.py
 
 可开启 `--set domain_randomization=true`，接通上游桌面、地面、背景随机化。不会自动改变质量、摩擦、相机标定等所有物理/视觉参数；这不等于完整 sim-to-real 域随机化。
 
-`isaac_batch._control_sequence` 将每侧 xyz+wxyz 交给官方 IK，再将得到的关节目标和夹爪目标插值为一个观测周期的控制序列，统一步进物理。IK 失败记为无效终止而非成功。`StackBlocksAdapter` 返回原始 binary reward，`info` 单独含 score、success 与原因。超时保留为 truncated，训练 critic 会 bootstrap；成功或无效 terminal 不 bootstrap。
+`isaac_batch._control_sequence` 将每侧 xyz+wxyz 交给官方 IK，再将得到的关节目标和夹爪目标插值为一个观测周期的控制序列，统一步进物理。IK 失败记为无效终止。`ParallelAdapter` 在 `info` 中返回训练奖励、官方分数、成功标志和终止原因。超时保留为 truncated，训练 critic 会 bootstrap；成功或无效 terminal 不 bootstrap。
 
 TCP 图像是临时传输 JPEG，由 `remote.py` 的成对编解码处理；它不写入示范数据。默认不传输积木位置。官方示范的图像编码规则仍全部由 XPolicyLab 解码函数负责。
 
@@ -265,7 +265,9 @@ logprob = dist.log_prob(stored_next_x).flatten(1).sum(-1)
 
 每轮 `finetune_episodes` 必须是 `num_envs` 的正整数倍。采样以完整 episode wave 为单位，已结束的 slot 从 active 列表移除，不继续发送动作。`max_decisions_per_episode` 是调试用采样上限；正式设置应至少覆盖任务 550 控制步。日志中的 collector_cutoff 表示人为截断，不能算环境失败或任务成功。
 
-PPO 使用 minibatch、多轮更新、优势标准化、策略 clip、value clip、梯度裁剪及近似 KL 提前停止。默认无内在奖励/奖励塑形。稀疏奖励可能使在线学习无提升，这需要更好的离线基座、超参或探索方法解决，不能通过改成功条件解决。
+PPO 使用 minibatch、多轮更新、优势标准化、策略 clip、value clip、梯度裁剪及近似 KL 提前停止。
+
+每回合首次抓起第 1、2、3 块不同积木时，分别增加 30、30、40 分。抓取代理判据要求同一只夹爪发出闭合命令，且连续两个控制步与积木中心的距离在 3.5 cm 内，积木比重置时抬高至少 4 cm。对尚未抓起的积木，在 15 cm 范围内刷新该回合的最近距离时增加少量分数，三块合计最多 5 分。两部分分数相加后除以 100 作为 PPO 奖励。`episodes.jsonl` 记录每回合的 `grasped_blocks`、回报、官方成功标志和 benchmark 分数。
 
 ### 5.5 手动分开运行服务器与学习器
 
