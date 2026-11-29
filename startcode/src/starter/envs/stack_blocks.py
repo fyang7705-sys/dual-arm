@@ -246,14 +246,16 @@ class ParallelAdapter:
         observations = []
         infos = []
         self._slots[0]._arm_reward_checks()
+        block_positions = self._block_positions()
         for index, seed in enumerate(seeds):
             slot = self._slots[index]
             slot._steps = 0
             observations.append(slot.policy_observation(self._raw(index)))
-            infos.append({"env_name": type(self.task).__name__, "seed": seed, "env_index": index})
+            infos.append({"env_name": type(self.task).__name__, "seed": seed, "env_index": index,
+                          "reach_goals": [[float(coord) for coord in block] for block in block_positions[index]]})
         self._grasp_rewards = [
             GraspReward(blocks, obs["proprio"])
-            for blocks, obs in zip(self._block_positions(), observations)
+            for blocks, obs in zip(block_positions, observations)
         ]
         return observations, infos
 

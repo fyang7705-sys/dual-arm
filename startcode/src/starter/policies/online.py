@@ -10,6 +10,7 @@ import torch
 
 from starter.envs.remote import RemoteEnv
 from starter.interfaces import ACTION_DIM
+from starter.policies.hindsight import HindsightCritic, reach_goals, relabel_episode, relabeled_count
 from starter.policies.models import Critic, ResidualActor
 from starter.policies.runtime import (FORMAT, append_metrics, assert_same_state, build_model, clone_state,
                                       load_payload, observation_arrays, ObservationHistory, pick_device, project_actions,
@@ -78,6 +79,7 @@ class Learner:
             self.critic.load_state_dict(payload["critic"])
             self.actor_opt.load_state_dict(payload["actor_optimizer"])
             self.critic_opt.load_state_dict(payload["critic_optimizer"])
+        self.her = HindsightCritic(int(self.cfg["width"]), config, payload, self.device)
 
     @torch.no_grad()
     def sample(self, observations):
@@ -117,7 +119,7 @@ class Learner:
         advantages = (advantages - advantages.mean()) / advantages.std(unbiased=False).clamp_min(1e-6)
         returns = torch.tensor([r["return"] for r in records], device=device, dtype=torch.float32)
         old_values = torch.tensor([r["value"] for r in records], device=device, dtype=torch.float32)
-        metrics = {"policy_loss": [], "value_loss": [], "approx_kl": [], "entropy": []}
+        metrics = {"policy_loss": [], "value_loss": [], "approx_kl": [], "entropy": [], "her_loss": []}
         batch_size = int(cfg.get("ppo_batch_size", 32))
         for _ in range(int(cfg.get("ppo_epochs", 4))):
             stop = False
@@ -156,18 +158,18 @@ class Learner:
                 actor_loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.actor.parameters(), float(cfg.get("max_grad_norm", 1)))
                 self.actor_opt.step()
-                value = self.critic(image, state)
+                features = self.critic.features(image, state)
+                value = self.critic.head(features).squeeze(-1)
                 clipped_value = old_values[ids] + (value - old_values[ids]).clamp(-0.2, 0.2)
                 value_loss = 0.5 * torch.maximum((value - returns[ids]).square(),
                                                   (clipped_value - returns[ids]).square()).mean()
                 if not torch.isfinite(value_loss):
                     raise FloatingPointError("Non-finite PPO critic loss")
-                self.critic_opt.zero_grad(set_to_none=True)
-                value_loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.critic.parameters(), float(cfg.get("max_grad_norm", 1)))
-                self.critic_opt.step()
+                her_loss = self.her.update(rows, features, value_loss, self.critic, self.critic_opt,
+                                           float(cfg.get("max_grad_norm", 1)))
                 for key, val in zip(metrics, (policy_loss, value_loss, kl, entropy)):
                     metrics[key].append(float(val.detach()))
+                metrics["her_loss"].append(her_loss)
                 if float(kl.detach()) > float(cfg.get("target_kl", 0.03)):
                     stop = True
                     break
@@ -175,7 +177,8 @@ class Learner:
                 break
         if self.base_snapshot is not None:
             assert_same_state(self.model, self.base_snapshot)
-        return {key: float(np.mean(values)) for key, values in metrics.items()}
+        return {**{key: float(np.mean(values)) for key, values in metrics.items()},
+                "her_relabeled": relabeled_count(records)}
 
 
 def collect(learner, env, config, update_index):
@@ -185,12 +188,16 @@ def collect(learner, env, config, update_index):
     gamma, lam = float(config.get("gamma", 0.99)), float(config.get("gae_lambda", 0.95))
     records, episode_metrics = [], []
     execute = int(learner.cfg["execute_steps"])
+    use_her = learner.her.coefficient > 0
     cap = int(config.get("max_decisions_per_episode", 550))
     if cap < 1:
         raise ValueError("max_decisions_per_episode must be positive")
     for wave in range(episodes // width):
         seeds = [int(config.get("seed", 0)) + update_index * episodes + wave * width + i for i in range(width)]
-        observations, _ = env.reset_batch(seeds)
+        observations, infos = env.reset_batch(seeds)
+        if use_her:
+            goals = [reach_goals(info) for info in infos]
+            initial_proprio = [obs["proprio"] for obs in observations]
         for i, observation in enumerate(observations):
             observation["env_idx"] = i
         if learner.history is not None:
@@ -220,6 +227,10 @@ def collect(learner, env, config, update_index):
                     if learner.history is not None:
                         learner.history.update([obs])
                     item = pending[i]
+                    if use_her and info.get("termination_reason") != "invalid":
+                        item["reach_endpoint"] = obs["proprio"]
+                    else:
+                        item.pop("reach_endpoint", None)
                     item["reward"] += gamma ** item["duration"] * reward
                     item["duration"] += 1
                     item["boundary"] = bool(terminated or truncated)
@@ -244,6 +255,8 @@ def collect(learner, env, config, update_index):
             if not active:
                 break
         for i in range(width):
+            if use_her:
+                relabel_episode(per_env[i], initial_proprio[i], goals[i], gamma)
             gae(per_env[i], gamma, lam)
             records.extend(per_env[i])
             episode_metrics.append({"seed": seeds[i], "return": raw_returns[i], "success": successes[i],
@@ -305,6 +318,7 @@ def train(kind, config):
                      "finetune_denoising_steps": learner.stochastic_steps,
                      "residual_scale": learner.scale, "critic": clone_state(learner.critic),
                      "actor_optimizer": learner.actor_opt.state_dict(), "critic_optimizer": learner.critic_opt.state_dict(),
+                     "hindsight": learner.her.state_dict(),
                      "update": update, "config": config, "source_checkpoint": str(source), "rng": rng_state()}
             save_checkpoint(directory / "policy_last.ckpt", saved)
             frequency = int(config.get("save_every", 10))

@@ -60,7 +60,10 @@ class Critic(nn.Module):
         self.condition = Condition(width)
         self.head = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, 1))
 
-    def forward(self, image, state):
+    def features(self, image, state):
         if image.ndim == 5:
             image, state = image[:, -1], state[:, -1]
-        return self.head(self.condition(image, state).mean(1)).squeeze(-1)
+        return self.condition(image, state).mean(1)
+
+    def forward(self, image, state):
+        return self.head(self.features(image, state)).squeeze(-1)

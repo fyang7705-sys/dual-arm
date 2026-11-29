@@ -46,6 +46,7 @@ from starter.envs.remote import RemoteEnv
 from starter.interfaces import ACTION_DIM, pack_ee_action
 from starter.paths import REPO_ROOT
 from starter.policies.act_model import ACT
+from starter.policies.hindsight import HindsightCritic, reach_goals, relabel_episode, relabeled_count
 from starter.rewards.grasp import training_reward
 
 FORMAT = "dual-arm.policy.v1"
@@ -98,10 +99,13 @@ class Critic(nn.Module):
         self.condition = Condition(width)
         self.head = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, 1))
 
-    def forward(self, image, state):
+    def features(self, image, state):
         if image.ndim == 5:
             image, state = image[:, -1], state[:, -1]
-        return self.head(self.condition(image, state).mean(1)).squeeze(-1)
+        return self.condition(image, state).mean(1)
+
+    def forward(self, image, state):
+        return self.head(self.features(image, state)).squeeze(-1)
 
 def seed_everything(seed):
     random.seed(seed)
@@ -294,6 +298,7 @@ class Learner:
             self.critic.load_state_dict(payload['critic'])
             self.actor_opt.load_state_dict(payload['actor_optimizer'])
             self.critic_opt.load_state_dict(payload['critic_optimizer'])
+        self.her = HindsightCritic(int(self.cfg['width']), config, payload, self.device)
 
     @torch.no_grad()
     def sample(self, observations):
@@ -328,7 +333,7 @@ class Learner:
             raise FloatingPointError('Non-finite rollout value targets')
         if any((not 1 <= r['duration'] <= int(self.cfg['execute_steps']) for r in records)):
             raise ValueError('Rollout duration must be between 1 and execute_steps')
-        metrics = {'policy_loss': [], 'value_loss': [], 'approx_kl': [], 'entropy': []}
+        metrics = {'policy_loss': [], 'value_loss': [], 'approx_kl': [], 'entropy': [], 'her_loss': []}
         early_stop = False
         actor_steps = 0
         batch_size = int(cfg.get('ppo_batch_size', 32))
@@ -360,19 +365,19 @@ class Learner:
                     actor_steps += 1
                 else:
                     early_stop = True
-                value = self.critic(image, state)
+                features = self.critic.features(image, state)
+                value = self.critic.head(features).squeeze(-1)
                 clipped_value = old_values[ids] + (value - old_values[ids]).clamp(-float(cfg.get('value_clip', 0.2)), float(cfg.get('value_clip', 0.2)))
                 value_loss = 0.5 * torch.maximum((value - returns[ids]).square(), (clipped_value - returns[ids]).square()).mean()
                 if float(cfg.get('value_clip', 0.2)) == 0:
                     value_loss = 0.5 * (value - returns[ids]).square().mean()
                 if not torch.isfinite(value_loss):
                     raise FloatingPointError('Non-finite PPO critic loss')
-                self.critic_opt.zero_grad(set_to_none=True)
-                value_loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.critic.parameters(), float(cfg.get('max_grad_norm', 1)), error_if_nonfinite=True)
-                self.critic_opt.step()
+                her_loss = self.her.update(rows, features, value_loss, self.critic, self.critic_opt,
+                                           float(cfg.get('max_grad_norm', 1)))
                 for key, val in zip(metrics, (policy_loss, value_loss, kl, entropy)):
                     metrics[key].append(float(val.detach()))
+                metrics['her_loss'].append(her_loss)
                 if float(kl.detach()) > float(cfg.get('target_kl', 0.03)):
                     stop = True
                     break
@@ -383,6 +388,7 @@ class Learner:
         result = {key: float(np.mean(values)) for key, values in metrics.items()}
         result.update(actor_steps=actor_steps, early_stop=early_stop, return_std=float(returns.std(unbiased=False)), advantage_std=float(np.std([r['advantage'] for r in records])))
         result['exact_kl'] = result['approx_kl']
+        result['her_relabeled'] = relabeled_count(records)
         return result
 
 def collect(learner, env, config, update_index):
@@ -392,12 +398,16 @@ def collect(learner, env, config, update_index):
     gamma, lam = (float(config.get('gamma', 0.99)), float(config.get('gae_lambda', 0.95)))
     records, episode_metrics = ([], [])
     execute = int(learner.cfg['execute_steps'])
+    use_her = learner.her.coefficient > 0
     cap = int(config.get('max_decisions_per_episode', 550))
     if cap < 1:
         raise ValueError('max_decisions_per_episode must be positive')
     for wave in range(episodes // width):
         seeds = [int(config.get('seed', 0)) + update_index * episodes + wave * width + i for i in range(width)]
-        observations, _ = env.reset_batch(seeds)
+        observations, infos = env.reset_batch(seeds)
+        if use_her:
+            goals = [reach_goals(info) for info in infos]
+            initial_proprio = [obs["proprio"] for obs in observations]
         if len(observations) != width:
             raise RuntimeError('Environment reset batch size mismatch')
         for i, observation in enumerate(observations):
@@ -432,6 +442,10 @@ def collect(learner, env, config, update_index):
                     if learner.history is not None:
                         learner.history.update([obs])
                     item = pending[i]
+                    if use_her and info.get("termination_reason") != "invalid":
+                        item["reach_endpoint"] = obs["proprio"]
+                    else:
+                        item.pop("reach_endpoint", None)
                     item['reward'] += gamma ** item['duration'] * reward
                     item['duration'] += 1
                     item['boundary'] = bool(terminated or truncated)
@@ -457,6 +471,8 @@ def collect(learner, env, config, update_index):
             if not active:
                 break
         for i in range(width):
+            if use_her:
+                relabel_episode(per_env[i], initial_proprio[i], goals[i], gamma)
             gae(per_env[i], gamma, lam)
             records.extend(per_env[i])
             episode_metrics.append({'seed': seeds[i], 'return': raw_returns[i], 'success': successes[i], 'score': last_scores[i], 'steps': frames[i], 'grasped_blocks': grasped_blocks[i], 'collector_cutoff': not per_env[i][-1]['terminal'] and i in active})
@@ -504,7 +520,7 @@ def train(kind, config):
                 import json
                 for episode in episodes:
                     f.write(json.dumps({'update': update + 1, **episode}) + '\n')
-            saved = {'format': FORMAT, 'kind': kind, 'stage': 'online', 'action_dim': ACTION_DIM, 'model_config': learner.cfg, 'stats': learner.stats, 'model': clone_state(learner.model), 'ema': None, 'residual': clone_state(learner.actor), 'diffusion_base': None, 'finetune_denoising_steps': learner.stochastic_steps, 'residual_scale': learner.scale, 'critic': clone_state(learner.critic), 'actor_optimizer': learner.actor_opt.state_dict(), 'critic_optimizer': learner.critic_opt.state_dict(), 'update': update, 'config': config, 'source_checkpoint': str(source), 'rng': rng_state()}
+            saved = {'format': FORMAT, 'kind': kind, 'stage': 'online', 'action_dim': ACTION_DIM, 'model_config': learner.cfg, 'stats': learner.stats, 'model': clone_state(learner.model), 'ema': None, 'residual': clone_state(learner.actor), 'diffusion_base': None, 'finetune_denoising_steps': learner.stochastic_steps, 'residual_scale': learner.scale, 'critic': clone_state(learner.critic), 'actor_optimizer': learner.actor_opt.state_dict(), 'critic_optimizer': learner.critic_opt.state_dict(), 'hindsight': learner.her.state_dict(), 'update': update, 'config': config, 'source_checkpoint': str(source), 'rng': rng_state()}
             save_checkpoint(directory / 'policy_last.ckpt', saved)
             frequency = int(config.get('save_every', 10))
             if frequency > 0 and (update + 1) % frequency == 0:

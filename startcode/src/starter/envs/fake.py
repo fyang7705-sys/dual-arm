@@ -104,7 +104,8 @@ class ToyBatchEnv:
         if len(seeds) != self.num_envs:
             raise ValueError("Seed count mismatch")
         self.steps = [0] * self.num_envs
-        return [self._observation(i) for i in range(self.num_envs)], [{} for _ in seeds]
+        goals = [[0.19, 0.0, 0.2], [0.4, 0.0, 0.2], [0.6, 0.0, 0.2]]
+        return [self._observation(i) for i in range(self.num_envs)], [{"reach_goals": goals} for _ in seeds]
 
     def step_batch(self, actions, active):
         if len(actions) != len(active):

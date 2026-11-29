@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 import threading
 import os
@@ -18,6 +19,7 @@ from starter.envs.fake import ToyBatchEnv
 from starter.envs.remote import RemoteEnv, serve
 from starter.interfaces import ARM_KEYS, ARM_WIDTHS
 from starter.policies.offline import train as offline
+from starter.policies.hindsight import relabel_episode, relabeled_count
 from starter.policies.online import Learner, clipped_objective, gae, train as online
 from starter.policies.runtime import Policy, load_payload, observation_arrays, project_actions
 
@@ -128,6 +130,9 @@ def test_full_offline_online_save_load_resume(config, kind):
     assert prediction.shape == (2, execute_steps, 16) and np.isfinite(prediction).all()
     result = online(kind, {**config, "offline_checkpoint": str(initial)})
     after = load_payload(result)
+    metrics = json.loads((result.parent / "metrics.jsonl").read_text().splitlines()[-1])
+    assert metrics["her_relabeled"] > 0
+    assert after["hindsight"]["optimizer"]["state"]
     if kind == "act":
         assert not changed(before["model"], after["model"])
         assert after["residual"] is not None
@@ -169,6 +174,23 @@ def test_gae_timeout_bootstraps_but_terminal_does_not():
     terminal = [{"reward": 1., "value": 2., "next_value": 0., "duration": 2, "boundary": True}]
     gae(terminal, .9, .95)
     assert terminal[0]["return"] == pytest.approx(1.)
+
+
+def test_hindsight_relabels_a_failed_reach_with_a_future_gripper_position():
+    def proprio(x):
+        return [x, 0, 0.2, 1, 0, 0, 0, 1] + [1, 0, 0.2, 1, 0, 0, 0, 1]
+
+    records = [
+        {"duration": 2, "reach_endpoint": proprio(0.05), "reward": 0.0},
+        {"duration": 3, "reach_endpoint": proprio(0.10), "reward": 0.0},
+        {"duration": 1, "terminal": True},
+    ]
+    relabel_episode(records, proprio(0), [[0.4, 0, 0.2], [0.5, 0, 0.2], [0.6, 0, 0.2]], 0.9)
+    assert relabeled_count(records) == 2
+    assert all(target == 0 for _, target, relabeled in records[0]["her"] if not relabeled)
+    assert [target for _, target, relabeled in records[1]["her"] if relabeled] == pytest.approx([0.9 ** 2])
+    assert "her" not in records[2]
+    assert records[0]["reward"] == 0.0
 
 
 def test_ppo_ratio_one_and_clipping():
@@ -262,8 +284,10 @@ def test_remote_reset_step_over_real_tcp():
     thread.start()
     env = RemoteEnv("127.0.0.1", port, timeout=3, reset_timeout=5)
     try:
-        obs, _ = env.reset_batch([0, 1])
+        obs, infos = env.reset_batch([0, 1])
         assert len(obs) == 2 and obs[0]["image"].shape == (24, 24, 3)
+        assert all(len(info["reach_goals"]) == 3 for info in infos)
+        assert "reach_goals" not in obs[0]
         assert env.privileged(0) == {}
         results = env.step_batch([o["proprio"] for o in obs], [0, 1])
         assert [r[1] for r in results] == [0., 0.]

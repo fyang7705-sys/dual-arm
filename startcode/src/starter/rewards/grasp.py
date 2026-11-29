@@ -14,7 +14,7 @@ CLOSED_GRIPPER = 0.55  # normalized gripper command, zero is closed
 X5_GRIPPER_OFFSET = 0.145
 
 
-def _gripper_centers(proprio):
+def gripper_centers(proprio):
     # X5's link6 origin is behind the fingers. The asset's gripper_bias
     # is 0.145 m along local +X. Rotate that axis by the wxyz quaternion.
     arm_width = sum(ARM_WIDTHS[:2])
@@ -38,7 +38,7 @@ class GraspReward:
 
     @staticmethod
     def _distances(blocks, proprio):
-        centers, openings = zip(*_gripper_centers(proprio))
+        centers, openings = zip(*gripper_centers(proprio))
         return [[dist(center, block) for block in blocks] for center in centers], openings
 
     def step(self, blocks, proprio):
