@@ -1,0 +1,485 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RoboDojo 接手标注</title>
+<style>
+  :root { font: 16px system-ui, sans-serif; background: #f4f6f8; color: #17232c; }
+  body { margin: 0 auto; max-width: 1150px; padding: 2rem 1.25rem; }
+  h1 { margin: 0 0 1rem; font-size: 1.6rem; }
+  button, select, input, textarea { font: inherit; color: inherit; }
+  button, select, input[type=number], input[type=text], textarea { background: white; border: 1px solid #b6c4cb; border-radius: .4rem; padding: .5rem .65rem; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: #12645c; color: white; border-color: #12645c; }
+  .bar { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; }
+  .subtle { color: #4c5f6c; overflow-wrap: anywhere; }
+  .panel { background: white; border: 1px solid #d6e0e5; border-radius: .65rem; padding: 1rem; }
+  main { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: 1rem; margin-top: 1rem; }
+  aside { max-height: 75vh; overflow-y: auto; }
+  aside button { display: block; width: 100%; margin-bottom: .4rem; text-align: left; }
+  aside button[aria-current=true] { border-color: #12645c; background: #e1f2ef; }
+  video { display: block; width: 100%; max-height: 60vh; background: #122029; border-radius: .35rem; margin: .7rem 0; }
+  input[type=range] { width: 100%; margin: .35rem 0; accent-color: #12645c; }
+  textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 3rem; margin: .5rem 0; }
+  output { min-height: 1.5rem; }
+  .paths { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: .65rem; margin-bottom: .9rem; }
+  .paths input { display: block; box-sizing: border-box; width: 100%; margin-top: .35rem; }
+  .correction-batches { border: 1px solid #d6e0e5; border-radius: .4rem; margin: 1rem 0 0; padding: .5rem .75rem; }
+  .correction-batches label { display: block; padding: .15rem 0; overflow-wrap: anywhere; }
+  #savedCorrectionBatches { max-height: 13rem; overflow: auto; }
+  .training-metrics { margin-top: 1rem; padding-top: .9rem; border-top: 1px solid #d6e0e5; }
+  .training-metrics p { margin: .45rem 0; }
+  .training-metrics table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  .training-metrics th, .training-metrics td { padding: .4rem .85rem; text-align: right; border-bottom: 1px solid #d6e0e5; }
+  .training-metrics th:first-child, .training-metrics td:first-child { text-align: left; padding-left: 0; }
+  .handoff-review { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid #d6e0e5; }
+  .handoff-review p { margin: .55rem 0; }
+  .handoff-review pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  [hidden] { display: none !important; }
+  @media (max-width: 660px) { main, .paths { grid-template-columns: 1fr; } aside { max-height: 10rem; } }
+</style>
+<h1>RoboDojo 接手标注</h1>
+<section class="panel">
+  <div class="paths">
+    <label>Checkpoint 文件
+      <input id="checkpointPath" type="text" list="checkpointOptions" placeholder="选择或粘贴服务器路径">
+      <datalist id="checkpointOptions"></datalist>
+    </label>
+    <label>标注视频文件夹
+      <input id="runPath" type="text" list="runOptions" placeholder="选择包含 _result.json 的文件夹">
+      <datalist id="runOptions"></datalist>
+    </label>
+    <button id="configure">应用路径</button>
+  </div>
+  <div class="bar">
+    <label>测评回合数 <input id="count" type="number" min="1" max="500" value="5" size="4"></label>
+    <label>ACT agg_window
+      <input id="aggWindow" type="number" min="1" step="1" required size="4" title="不能超过 checkpoint 的动作 chunk">
+    </label>
+    <button id="evaluate" class="primary" disabled>测评当前 checkpoint</button>
+    <button id="handoff" disabled>批量专家接手</button>
+    <label>训练轮数 <input id="epochs" type="number" min="1" value="5" size="4"></label>
+    <button id="train" disabled>重新训练</button>
+    <button id="openResult" hidden>查看本次失败视频</button>
+    <button id="useCheckpoint" hidden>使用新 checkpoint</button>
+  </div>
+  <p><output id="job" aria-live="polite"></output></p>
+  <div id="checkpoint" class="subtle"></div>
+  <div id="jobPath" class="subtle"></div>
+  <fieldset id="correctionBatches" class="correction-batches">
+    <legend>训练用专家数据</legend>
+    <label><input id="currentCorrections" type="checkbox" checked> 当前标注 <span id="currentCorrectionCount"></span></label>
+    <div id="savedCorrectionBatches"></div>
+  </fieldset>
+  <section id="trainingMetrics" class="training-metrics" hidden aria-labelledby="trainingMetricsTitle">
+    <strong id="trainingMetricsTitle">每轮 Loss</strong>
+    <p class="subtle"><span id="trainingBatch"></span></p>
+    <p id="trainingMetricsEmpty">暂无已完成轮次</p>
+    <table id="trainingLossTable">
+      <thead><tr>
+        <th scope="col">轮次</th><th scope="col">训练 loss</th><th scope="col">验证 loss</th>
+        <th scope="col" id="originalValidationLoss" hidden>旧演示验证 loss</th>
+        <th scope="col" id="correctionValidationLoss" hidden>专家片段验证 loss</th>
+      </tr></thead>
+      <tbody id="trainingLossRows"></tbody>
+    </table>
+  </section>
+</section>
+<main id="review" hidden>
+  <aside class="panel" id="episodes" aria-label="失败回合"></aside>
+  <section class="panel">
+    <div class="bar">
+      <strong id="title"></strong>
+      <label>相机 <select id="camera"></select></label>
+      <output id="counter"></output>
+    </div>
+    <video id="video" preload="metadata" muted playsinline></video>
+    <input id="timeline" type="range" min="0" value="0" aria-label="视频帧">
+    <div class="bar">
+      <button id="play" aria-keyshortcuts="Space">播放 / 暂停</button>
+      <button id="back" aria-keyshortcuts="ArrowLeft">上一帧</button>
+      <button id="forward" aria-keyshortcuts="ArrowRight">下一帧</button>
+      <span class="subtle">↑ ↓ 切换回合</span>
+    </div>
+    <label for="note">接手备注</label>
+    <textarea id="note" maxlength="500" placeholder="例如：第一次抓空，三个方块仍在桌上"></textarea>
+    <div class="bar">
+      <button id="save" class="primary">保存标点</button>
+      <button id="next">保存并看下一回合 ↵</button>
+      <output id="status" aria-live="polite"></output>
+    </div>
+    <p id="destination" class="subtle"></p>
+    <section id="handoffReview" class="handoff-review" hidden aria-label="专家接手回看">
+      <div class="bar">
+        <strong>专家接手回看</strong>
+        <label id="handoffCameraLabel">相机 <select id="handoffCamera"></select></label>
+        <button id="jumpToHandoff" hidden>跳到接手点</button>
+      </div>
+      <p id="handoffStatus"></p>
+      <video id="handoffVideo" controls preload="metadata" muted playsinline hidden></video>
+      <details id="handoffDetails">
+        <summary>接手诊断</summary>
+        <pre id="handoffDiagnostic"></pre>
+      </details>
+    </section>
+  </section>
+</main>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const video = byId("video");
+const camera = byId("camera");
+const timeline = byId("timeline");
+const handoffVideo = byId("handoffVideo");
+const handoffCamera = byId("handoffCamera");
+let handoffKey, correctionBatchesKey;
+let data, index = 0, frame = 0, pendingSeek = null, saving = false, poll = null, refreshRevision = 0;
+const episode = () => data.episodes[index];
+const cameraLabels = {cam_head: "头部", cam_left_wrist: "左腕", cam_right_wrist: "右腕"};
+
+async function api(path, body) {
+  const options = body === undefined ? {} : {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
+  };
+  const response = await fetch(path, options);
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || response.statusText);
+  return result;
+}
+
+function renderList() {
+  byId("episodes").replaceChildren(...data.episodes.map((item, n) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "布局 " + item.layout_id + " · 回合 " + item.episode_id
+      + (item.selection ? " ✓" : "")
+      + (item.handoff ? (item.handoff.success ? " · 接手成功" : " · 接手失败") : "");
+    button.setAttribute("aria-current", String(n === index));
+    button.onclick = () => openEpisode(n);
+    return button;
+  }));
+}
+
+function renderFrame() {
+  const step = episode().frame_steps?.[frame];
+  timeline.value = frame;
+  byId("counter").textContent = "帧 " + frame + " / " + (episode().frames - 1)
+    + (step === undefined ? " · 候选帧" : " · 已执行 " + step + " 步");
+}
+
+function seek(target) {
+  video.pause();
+  frame = Math.max(0, Math.min(episode().frames - 1, target));
+  renderFrame();
+  if (video.readyState >= 1) {
+    pendingSeek = null;
+    video.currentTime = (frame + 0.5) / episode().fps;
+  } else {
+    pendingSeek = frame;
+  }
+}
+
+function loadClip() {
+  video.pause();
+  pendingSeek = frame;
+  video.src = "/video/" + episode().episode_id + "/" + camera.value
+    + "?run=" + encodeURIComponent(data.eval_run);
+  video.load();
+}
+
+function loadHandoffClip() {
+  const attempt = episode().handoff;
+  handoffVideo.src = "/handoff-video/" + attempt.batch + "/" + episode().episode_id
+    + "/" + handoffCamera.value + "?run=" + encodeURIComponent(data.eval_run);
+}
+
+function renderHandoff() {
+  const item = episode();
+  const attempt = item?.handoff;
+  const key = attempt ? JSON.stringify([data.eval_run, item.episode_id, attempt.batch]) : null;
+  if (key === handoffKey) return;
+  handoffKey = key;
+  byId("handoffReview").hidden = !attempt;
+  handoffVideo.pause();
+  handoffVideo.removeAttribute("src");
+  handoffVideo.load();
+  if (!attempt) return;
+
+  const hasVideo = attempt.cameras.length > 0;
+  const combined = Number.isFinite(attempt.video_prefix_s);
+  handoffVideo.hidden = !hasVideo;
+  byId("handoffCameraLabel").hidden = !hasVideo;
+  byId("jumpToHandoff").hidden = !hasVideo || !combined;
+  handoffCamera.replaceChildren(...attempt.cameras.map(c => new Option(cameraLabels[c], c)));
+  if (hasVideo) loadHandoffClip();
+  byId("handoffStatus").textContent = (attempt.success ? "成功" : "失败")
+    + (attempt.score === undefined ? "" : " · 得分 " + attempt.score)
+    + " · 第 " + attempt.after_control_step + " 步交接"
+    + (combined && hasVideo ? "（视频 " + attempt.video_prefix_s.toFixed(2) + " 秒）" : "")
+    + (hasVideo ? (combined ? "" : " · 仅专家阶段") : " · 暂无回看视频");
+  const diagnostics = [
+    attempt.error,
+    attempt.n_blocks === undefined ? null : "识别到 " + attempt.n_blocks + " 个方块",
+    attempt.plan === "none" ? "专家未生成堆叠计划" : null,
+    attempt.training_frames ? "可训练轨迹 " + attempt.training_frames + " 帧" : null,
+    attempt.calls?.length ? "动作调用\n" + JSON.stringify(attempt.calls, null, 2) : null,
+    attempt.events?.length ? "执行事件\n" + JSON.stringify(attempt.events, null, 2) : null,
+    attempt.verify?.length ? "状态验证\n" + JSON.stringify(attempt.verify, null, 2) : null,
+    ...Object.values(attempt.video_errors || {}),
+    "日志 " + attempt.log
+  ];
+  byId("handoffDiagnostic").textContent = diagnostics.filter(Boolean).join("\n\n");
+  byId("handoffDetails").open = Boolean(attempt.error);
+}
+
+handoffCamera.onchange = loadHandoffClip;
+byId("jumpToHandoff").onclick = () => {
+  handoffVideo.currentTime = episode().handoff.video_prefix_s;
+};
+
+function openEpisode(target) {
+  if (saving || target < 0 || target >= data.episodes.length) return;
+  index = target;
+  const item = episode();
+  const selected = item.selection;
+  frame = selected?.video_frame ?? 0;
+  timeline.max = item.frames - 1;
+  camera.replaceChildren(...item.cameras.map(c => new Option(cameraLabels[c], c)));
+  if (selected) camera.value = selected.camera;
+  byId("note").value = selected?.note ?? "";
+  byId("status").textContent = selected ? "已保存" : "";
+  byId("title").textContent = "布局 " + item.layout_id + " · 得分 " + item.score;
+  renderList();
+  renderFrame();
+  loadClip();
+  renderHandoff();
+}
+
+video.addEventListener("loadedmetadata", () => { if (pendingSeek !== null) seek(pendingSeek); });
+video.addEventListener("timeupdate", () => {
+  if (!data?.episodes.length || video.paused) return;
+  frame = Math.min(episode().frames - 1, Math.floor(video.currentTime * episode().fps));
+  renderFrame();
+});
+video.addEventListener("error", () => { byId("status").textContent = "无法加载视频"; });
+camera.onchange = loadClip;
+timeline.oninput = () => seek(Number(timeline.value));
+byId("back").onclick = () => seek(frame - 1);
+byId("forward").onclick = () => seek(frame + 1);
+byId("play").onclick = () => video.paused ? video.play().catch(err => {
+  byId("status").textContent = err.message;
+}) : video.pause();
+
+async function save(moveNext) {
+  if (saving || !episode() || video.readyState < 1) return;
+  video.pause();
+  saving = true;
+  const item = episode();
+  try {
+    item.selection = await api("/selection", {
+      eval_run: data.eval_run, episode_id: item.episode_id, video_frame: frame,
+      camera: camera.value, note: byId("note").value
+    });
+    byId("status").textContent = "已保存第 " + frame + " 帧";
+    renderList();
+    showJob(data.job);
+  } catch (error) {
+    byId("status").textContent = error.message;
+    return;
+  } finally {
+    saving = false;
+  }
+  if (moveNext && index + 1 < data.episodes.length) openEpisode(index + 1);
+}
+byId("save").onclick = () => save(false);
+byId("next").onclick = () => save(true);
+
+document.addEventListener("keydown", event => {
+  if (!data?.episodes.length || event.altKey || event.ctrlKey || event.metaKey
+      || ["INPUT", "SELECT", "TEXTAREA", "BUTTON", "VIDEO"].includes(event.target.tagName)) return;
+  const actions = {
+    " ": () => byId("play").click(), ArrowLeft: () => seek(frame - 1),
+    ArrowRight: () => seek(frame + 1), ArrowUp: () => openEpisode(index - 1),
+    ArrowDown: () => openEpisode(index + 1), Enter: () => save(true)
+  };
+  if (actions[event.key]) {
+    event.preventDefault();
+    actions[event.key]();
+  }
+});
+
+function trainedCheckpoint(job) {
+  return job?.checkpoint || (!job ? data.training_metrics?.checkpoint : null);
+}
+
+function renderTraining(metrics) {
+  byId("trainingMetrics").hidden = !metrics;
+  if (!metrics) return;
+  byId("trainingBatch").textContent = metrics.id;
+  const hasEpochs = metrics.epochs.length > 0;
+  byId("trainingLossTable").hidden = !hasEpochs;
+  byId("trainingMetricsEmpty").hidden = hasEpochs;
+  const showSeparateLoss = metrics.epochs.some(epoch => epoch.validation_correction_loss != null);
+  byId("originalValidationLoss").hidden = !showSeparateLoss;
+  byId("correctionValidationLoss").hidden = !showSeparateLoss;
+  byId("trainingLossRows").replaceChildren(...metrics.epochs.map(epoch => {
+    const row = document.createElement("tr");
+    row.insertCell().textContent = epoch.epoch;
+    row.insertCell().textContent = epoch.train_loss.toPrecision(7);
+    row.insertCell().textContent = epoch.validation_loss.toPrecision(7);
+    if (showSeparateLoss) {
+      row.insertCell().textContent = epoch.validation_original_loss?.toPrecision(7) ?? "—";
+      row.insertCell().textContent = epoch.validation_correction_loss?.toPrecision(7) ?? "—";
+    }
+    return row;
+  }));
+}
+
+function selectedCorrectionBatches() {
+  return Array.from(byId("savedCorrectionBatches").querySelectorAll("input:checked"), input => input.value);
+}
+
+function renderCorrectionBatches(busy) {
+  const batches = data.correction_batches || [];
+  const key = JSON.stringify(batches);
+  if (key !== correctionBatchesKey) {
+    const selected = new Set(selectedCorrectionBatches());
+    byId("savedCorrectionBatches").replaceChildren(...batches.map(batch => {
+      const label = document.createElement("label");
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.value = batch.id;
+      input.checked = selected.has(batch.id);
+      const time = batch.id.split("/")[1];
+      const source = batch.preview ? "测评 " + batch.preview + " · " : "";
+      label.append(input, " " + source + "接手 " + time + " · " + batch.count + " 条");
+      return label;
+    }));
+    correctionBatchesKey = key;
+  }
+  const count = data.correction_count || 0;
+  byId("currentCorrectionCount").textContent = "· " + count + " 条";
+  byId("currentCorrections").disabled = count === 0;
+  byId("correctionBatches").disabled = busy;
+  const hasCorrections = (byId("currentCorrections").checked && count > 0)
+    || selectedCorrectionBatches().length > 0;
+  byId("train").disabled = busy || !data.evaluation_checkpoint || !hasCorrections;
+}
+
+function showJob(job) {
+  const busy = job?.state === "running";
+  const candidates = data.episodes.filter(item => item.selection);
+  const exact = candidates.filter(item => item.selection.after_control_step !== null);
+  byId("checkpointPath").disabled = busy;
+  byId("evaluate").disabled = !data.evaluation_checkpoint || busy;
+  byId("aggWindow").disabled = busy;
+  byId("handoff").disabled = busy || exact.length === 0 || exact.length !== candidates.length;
+  renderCorrectionBatches(busy);
+  byId("useCheckpoint").hidden = !trainedCheckpoint(job);
+  byId("openResult").hidden = !(job?.operation === "preview" && job.state === "done"
+    && job.failed && data.eval_run !== job.run);
+  const name = {preview: "测评", handoff: "专家接手", train: "训练"}[job?.operation] || "";
+  let result = "";
+  if (job?.state === "done") {
+    if (job.operation === "preview") result = " · " + job.failed + " / " + job.count + " 个失败回合";
+    if (job.operation === "handoff") result = " · " + job.success + " / " + job.count + " 条纠正成功";
+    if (job.operation === "train") result = " · 新 checkpoint 已保存";
+  }
+  const windowText = job?.temporal_agg_window ? " · agg_window " + job.temporal_agg_window : "";
+  byId("job").textContent = !job ? "" : job.state === "running" ? name + "进行中" + windowText
+    : job.state === "error" ? name + "失败 · " + job.error + windowText
+    : name + "完成" + result + windowText;
+  byId("jobPath").textContent = trainedCheckpoint(job) || job?.log || "";
+  const legacy = candidates.length > exact.length
+    ? " · 旧视频的候选 layout 会用于下一次测评，请在新视频重新标点" : "";
+  const previewWindow = data.preview_temporal_agg_window;
+  const previewText = previewWindow ? " · 视频 agg_window " + previewWindow : "";
+  byId("checkpoint").textContent = "标注 " + candidates.length + " · 可接手 " + exact.length
+    + " · 成功纠正 " + (data.correction_count || 0) + previewText + legacy;
+}
+
+async function refresh(nextData) {
+  clearTimeout(poll);
+  const revision = ++refreshRevision;
+  try {
+    const loaded = nextData ?? await api("/episodes");
+    if (revision !== refreshRevision) return;
+    const firstLoad = !data;
+    const previousRun = data?.eval_run;
+    data = loaded;
+    if (firstLoad) byId("aggWindow").value = data.default_temporal_agg_window;
+    if (previousRun !== data.eval_run || !byId("checkpointPath").value) {
+      byId("checkpointPath").value = data.evaluation_checkpoint || "";
+    }
+    if (previousRun !== data.eval_run) byId("runPath").value = data.eval_run || "";
+    showJob(data.job);
+    renderTraining(data.training_metrics);
+    byId("review").hidden = data.episodes.length === 0;
+    if (data.episodes.length && previousRun !== data.eval_run) {
+      byId("destination").textContent = data.output;
+      openEpisode(0);
+    } else {
+      renderList();
+      renderHandoff();
+    }
+    if (data.job?.state === "running") poll = setTimeout(refresh, 1500);
+  } catch (error) {
+    byId("job").textContent = error.message;
+  }
+}
+
+async function configure() {
+  if (saving) return;
+  const changes = {run: byId("runPath").value.trim()};
+  const checkpoint = byId("checkpointPath");
+  if (!checkpoint.disabled) changes.checkpoint = checkpoint.value.trim();
+  await refresh(await api("/configure", changes));
+}
+
+async function startJob(path, payload) {
+  try {
+    const job = await api(path, payload);
+    showJob(job);
+    if (job.operation === "train") renderTraining({id: job.id, epochs: []});
+    clearTimeout(poll);
+    poll = setTimeout(refresh, 1500);
+  } catch (error) {
+    byId("job").textContent = error.message;
+  }
+}
+
+byId("configure").onclick = () => configure().catch(error => { byId("job").textContent = error.message; });
+byId("evaluate").onclick = () => {
+  if (byId("count").reportValidity() && byId("aggWindow").reportValidity()) {
+    startJob("/evaluate", {
+      count: Number(byId("count").value), temporal_agg_window: Number(byId("aggWindow").value)
+    });
+  }
+};
+byId("handoff").onclick = () => startJob("/handoff", {});
+byId("correctionBatches").onchange = () => renderCorrectionBatches(data.job?.state === "running");
+byId("train").onclick = () => {
+  if (byId("epochs").reportValidity() && window.confirm("用原始演示和所选专家数据开始训练？")) {
+    startJob("/train", {
+      epochs: Number(byId("epochs").value),
+      correction_batches: selectedCorrectionBatches(),
+      use_current_corrections: byId("currentCorrections").checked && !byId("currentCorrections").disabled,
+    });
+  }
+};
+byId("openResult").onclick = () => {
+  byId("runPath").value = data.job.run;
+  byId("configure").click();
+};
+byId("useCheckpoint").onclick = () => {
+  byId("checkpointPath").value = trainedCheckpoint(data.job);
+  byId("configure").click();
+};
+api("/choices").then(paths => {
+  byId("checkpointOptions").replaceChildren(...paths.checkpoints.map(path => new Option(path)));
+  byId("runOptions").replaceChildren(...paths.runs.map(path => new Option(path)));
+}).catch(error => { byId("job").textContent = error.message; });
+refresh();
+</script>
+</html>

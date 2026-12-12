@@ -26,6 +26,15 @@ def simulator_command(config):
                  "--enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera"]
     if config.get("domain_randomization", False):
         simulator.append("--domain-randomization")
+    expert_output = config.get("expert_output")
+    if expert_output:
+        expert_output = Path(expert_output).expanduser().resolve()
+        simulator += ["--expert-output", str(expert_output)]
+    handoff_request = config.get("handoff_request")
+    if handoff_request:
+        if config.get("env_launch", "docker") != "native" or config.get("layout_source") != "eval":
+            raise ValueError("Handoff jobs require native simulation and saved eval layouts")
+        simulator += ["--handoff-request", str(Path(handoff_request).expanduser().resolve())]
     environment = dict(os.environ)
     environment.update({"STACK_BLOCKS_ROOT": str(REPO_ROOT), "CUDA_VISIBLE_DEVICES": gpu,
                         "PYTHONPATH": os.pathsep.join((str(REPO_ROOT / "src"), str(root),
@@ -48,6 +57,9 @@ def simulator_command(config):
     for value in ("CUDA_VISIBLE_DEVICES=0", "ACCEPT_EULA=Y", "PRIVACY_CONSENT=Y", "NVIDIA_DRIVER_CAPABILITIES=all"):
         command += ["-e", value]
     command += ["-v", f"{REPO_ROOT}:{REPO_ROOT}"]
+    if expert_output and not expert_output.is_relative_to(REPO_ROOT):
+        expert_output.parent.mkdir(parents=True, exist_ok=True)
+        command += ["-v", f"{expert_output.parent}:{expert_output.parent}"]
     if root != REPO_ROOT / "third_party/RoboDojo":
         command += ["-v", f"{root}:{root}"]
     # Resolve symlinked assets at the same absolute path, as cuRobo embeds it.

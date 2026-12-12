@@ -68,10 +68,10 @@ def _seed_gripper_state(task) -> None:
     reward_manager = getattr(task, "reward_manager", None)
     if reward_manager is None:
         return
-    # stack_blocks_random checks current block poses and initial robot poses.
+    # Both stack-blocks tasks check current block poses and initial robot poses.
     # The generic initializer also snapshots every object with NumPy.
     if (
-        type(task).__name__ != "stack_blocks_random"
+        type(task).__name__ not in ("stack_blocks", "stack_blocks_random")
         and hasattr(task, "success")
         and hasattr(reward_manager, "init_state")
     ):
@@ -231,9 +231,10 @@ class ParallelAdapter:
     task can keep the single-environment ``take_action`` / ``get_obs`` pair.
     """
 
-    def __init__(self, task: Any):
+    def __init__(self, task: Any, *, capture_raw=False):
         self.task = task
         self.num_envs = int(getattr(task, "num_envs", 1))
+        self.raw_observations = {} if capture_raw else None
         self._slots = [StackBlocksAdapter(task, env_index=index) for index in range(self.num_envs)]
         self._grasp_rewards: list[GraspReward] = []
 
@@ -250,7 +251,10 @@ class ParallelAdapter:
         for index, seed in enumerate(seeds):
             slot = self._slots[index]
             slot._steps = 0
-            observations.append(slot.policy_observation(self._raw(index)))
+            raw = self._raw(index)
+            if self.raw_observations is not None:
+                self.raw_observations[index] = raw
+            observations.append(slot.policy_observation(raw))
             infos.append({"env_name": type(self.task).__name__, "seed": seed, "env_index": index,
                           "reach_goals": [[float(coord) for coord in block] for block in block_positions[index]]})
         self._grasp_rewards = [
@@ -274,6 +278,8 @@ class ParallelAdapter:
         block_positions = self._block_positions()
         results = []
         for raw, index in zip(raws, active):
+            if self.raw_observations is not None:
+                self.raw_observations[index] = raw
             slot = self._slots[index]
             slot._steps += 1
             score, success_reward = slot._external_signals(final_check=slot._steps >= slot.step_limit)

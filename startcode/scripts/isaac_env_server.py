@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import os
 import sys
+import traceback
 
 from isaaclab.app import AppLauncher
 
@@ -24,8 +26,18 @@ parser.add_argument("--once", action="store_true")
 parser.add_argument("--layout-source", choices=("random", "eval", "train", "validation"), default="random")
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--domain-randomization", action="store_true")
+parser.add_argument("--expert-output", help="Run v04 once and save a successful HDF5 demonstration")
+parser.add_argument("--handoff-request", help="Record a checkpoint preview or replay a marked expert handoff")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
+if (args.expert_output or args.handoff_request) and (
+    args.num_envs != 1 or args.task not in ("stack_blocks", "stack_blocks_random")
+):
+    parser.error("Expert collection requires one stack_blocks or stack_blocks_random scene")
+if args.expert_output and args.handoff_request:
+    parser.error("Select either --expert-output or --handoff-request")
+if args.handoff_request and args.layout_source != "eval":
+    parser.error("--handoff-request requires --layout-source eval")
 
 from env.camera_manager.capture.render_sync import add_zero_delay_kit_args
 
@@ -78,14 +90,26 @@ def main() -> None:
     OmegaConf.update(env_cfg, "eval_cfg", {"domain_randomization": randomization}, force_add=True)
     env_cfg = process_randomization(env_cfg)
     env_cfg, _eval_num = process_config(env_cfg, task_name=task_name)
-    # Keep only the permitted head-camera capture for online learning.
-    for camera in ("cam_left_wrist", "cam_right_wrist"):
-        OmegaConf.update(env_cfg, f"camera.annotator.{camera}.enabled", False, force_add=True)
+    observation = eval_cfg.get("observation") or {}
+    if args.expert_output or args.handoff_request:
+        from starter.experts.v04 import CAMERAS, V04Expert
+
+        vision = {**observation.get("vision", {}), "depth": True,
+                  "intrinsic_matrix": True, "extrinsic_matrix": True}
+        observation = {**observation, "vision": vision}
+        for camera in CAMERAS:
+            config_path = f"camera.annotator.{camera}"
+            OmegaConf.update(env_cfg, f"{config_path}.enabled", True, force_add=True)
+            OmegaConf.update(env_cfg, f"{config_path}.distance_to_image_plane_capture",
+                             {"type": "distance_to_image_plane", "device": "cpu"}, force_add=True)
+    else:
+        # Keep only the permitted head-camera capture for online learning.
+        for camera in ("cam_left_wrist", "cam_right_wrist"):
+            OmegaConf.update(env_cfg, f"camera.annotator.{camera}.enabled", False, force_add=True)
     OmegaConf.update(env_cfg, "sim.scene.num_envs", width, force_add=True)
     # Official eval sets this from observation.collect_freq. Without it,
     # CameraManager treats default_frequency as a local and crashes while
     # creating the wrist and head cameras.
-    observation = eval_cfg.get("observation") or {}
     OmegaConf.update(
         env_cfg,
         "camera.default_frequency",
@@ -95,7 +119,7 @@ def main() -> None:
     env_cfg.sim.seed = [args.seed + index for index in range(width)]
     OmegaConf.update(env_cfg, "sim.device", args.device, force_add=True)
     task = task_class(env_cfg, simulation_app)
-    install_parallel_control(task, eval_cfg.get("observation", {}), task_name)
+    install_parallel_control(task, observation, task_name)
     layouts = args.layout_source
     if args.layout_source != "random":
         split = None if args.layout_source == "eval" else args.layout_source
@@ -103,7 +127,24 @@ def main() -> None:
         layouts = f"{args.layout_source} ({layout_count})"
     print(f"[env] task {task_name} ready num_envs {width} layouts={layouts}", flush=True)
     try:
-        serve(ParallelAdapter(task), args.host, args.port, once=args.once)
+        adapter = ParallelAdapter(task, capture_raw=bool(args.handoff_request))
+        if args.handoff_request:
+            from starter.handoffs import run_request
+
+            run_request(adapter, args.handoff_request, layout_count)
+            return
+        if args.expert_output:
+            adapter.reset_batch([args.seed])
+            report = V04Expert(task).run(output=args.expert_output, seed=args.seed)
+            print(json.dumps(report, ensure_ascii=False), flush=True)
+            if "output" not in report:
+                raise SystemExit("v04 did not produce a successful demonstration")
+            return
+        serve(adapter, args.host, args.port, once=args.once)
+    except BaseException:
+        # Isaac can exit from framework shutdown before Python prints the error.
+        traceback.print_exc()
+        raise
     finally:
         task.close()
         simulation_app.close()

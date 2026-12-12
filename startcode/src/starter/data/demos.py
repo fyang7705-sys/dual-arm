@@ -82,6 +82,11 @@ def split_episodes(config):
         files = files[:limit]
     if len(files) < 2:
         raise ValueError(f"Need >=2 real episodes for a disjoint train/validation split: {root}")
+    return split_episode_files(files, config)
+
+
+def split_episode_files(files, config):
+    files = list(files)
     random.Random(int(config.get("seed", 0))).shuffle(files)
     fraction = float(config.get("val_fraction", 0.1))
     if not 0 < fraction < 1:
@@ -120,7 +125,7 @@ class ChunkDataset:
     No persistent h5py handles cross DataLoader worker/fork boundaries. Padding
     stays inside its episode, and validation episodes never enter train stats.
     """
-    def __init__(self, files, chunk, image_size, stats, obs_steps=None, camera_names=None):
+    def __init__(self, files, chunk, image_size, stats, obs_steps=None, camera_names=None, *, expert_only=False):
         self.files, self.chunk, self.image_size, self.stats = list(files), int(chunk), image_size, stats
         shape = [image_size] if isinstance(image_size, int) else image_size
         if self.chunk < 1 or not shape or min(shape) < 16:
@@ -133,7 +138,7 @@ class ChunkDataset:
         self.obs_steps = int(obs_steps) if self.temporal else 1
         if self.obs_steps < 1:
             raise ValueError("obs_steps must be positive")
-        self.ends = []
+        self.starts, self.ends = [], []
         total = 0
         for path in self.files:
             with h5py.File(path, "r") as f:
@@ -145,7 +150,11 @@ class ChunkDataset:
                     lengths.append(len(f[key]))
                 if min(lengths) < 1 or len(set(lengths)) != 1:
                     raise ValueError(f"Unaligned or empty episode {path}: {lengths}")
-                total += lengths[0]
+                start = int(f.attrs.get("expert_start_frame", 0)) if expert_only else 0
+                if not 0 <= start < lengths[0]:
+                    raise ValueError(f"Invalid expert start in {path}: {start}")
+                self.starts.append(start)
+                total += lengths[0] - start
                 self.ends.append(total)
 
     def __len__(self):
@@ -153,7 +162,7 @@ class ChunkDataset:
 
     def __getitem__(self, index):
         episode = bisect.bisect_right(self.ends, index)
-        start = index - (self.ends[episode - 1] if episode else 0)
+        start = self.starts[episode] + index - (self.ends[episode - 1] if episode else 0)
         with h5py.File(self.files[episode], "r") as f:
             history = [max(0, start - self.obs_steps + 1 + i) for i in range(self.obs_steps)]
             state = np.stack([_pack_group(f["state"], t) for t in history])

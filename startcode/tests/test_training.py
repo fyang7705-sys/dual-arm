@@ -162,6 +162,39 @@ def test_chunk_padding_never_crosses_episodes_and_stats_only_train(config):
     assert normalization_stats(train) == stats
 
 
+@pytest.mark.parametrize("correction_count", [1, 4])
+def test_corrections_warmstart_splits_by_source(config, tmp_path, correction_count):
+    from shutil import copyfile
+
+    config = {**config, "epochs": 1}
+    original = offline("act", config)
+    initial = load_payload(original)
+    corrections = [tmp_path / f"correction_{index}.hdf5" for index in range(correction_count)]
+    for correction in corrections:
+        copyfile(initial["split"]["train"][0], correction)
+        with h5py.File(correction, "r+") as f:
+            f.attrs["expert_start_frame"] = 2
+    updated = offline("act", {**config, "init_checkpoint": str(original),
+                              "correction_files": list(map(str, corrections))})
+    result = load_payload(updated)
+    assert result["stats"] == initial["stats"]
+    train, val = (set(result["split"][phase]) for phase in ("train", "validation"))
+    assert train.isdisjoint(val)
+    assert set(initial["split"]["validation"]) <= val
+    assert set(initial["split"]["train"]) <= train
+    correction_paths = set(map(str, corrections))
+    assert correction_paths <= train | val
+    held_out = int(correction_count > 1)
+    assert len(correction_paths & val) == held_out
+    metrics = json.loads((updated.parent / "metrics.jsonl").read_text())
+    assert metrics["validation_frames"] == 4 + held_out * 2
+    if held_out:
+        assert metrics["validation_loss"] == pytest.approx(
+            (4 * metrics["validation_original_loss"] + 2 * metrics["validation_correction_loss"]) / 6)
+    else:
+        assert "validation_correction_loss" not in metrics
+
+
 def test_missing_data_cannot_silently_use_hold_demos(config):
     with pytest.raises(ValueError, match="real episodes"):
         offline("act", {**config, "data_path": "/definitely/missing"})
@@ -350,3 +383,16 @@ def test_xpolicylab_official_ws_server_client(config, monkeypatch):
         asyncio.run_coroutine_threadsafe(server.stop(), loop).result(10)
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=10)
+
+
+def test_correction_validation_keeps_each_layout_together(config, tmp_path):
+    from starter.policies.offline import training_split
+
+    rows = [str(tmp_path / f"correction_{index}.hdf5") for index in range(4)]
+    groups = {path: f"layout_{index // 2}" for index, path in enumerate(rows)}
+    config = {**config, "correction_files": rows, "correction_groups": groups}
+    train, _, validation = training_split(config)
+    assert len(validation) == 2
+    assert len({groups[str(path)] for path in validation}) == 1
+    assert {groups[str(path)] for path in train if str(path) in groups}.isdisjoint(
+        {groups[str(path)] for path in validation})
